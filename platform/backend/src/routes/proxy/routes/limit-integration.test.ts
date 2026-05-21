@@ -172,6 +172,11 @@ describe("LLM proxy limit enforcement (integration)", () => {
         code: "token_cost_limit_exceeded",
       },
     });
+    expect(response.headers["x-archestra-limit-remaining"]).toBe("0");
+    expect(response.headers["x-archestra-limit-value"]).toBe("1");
+    expect(response.headers["x-archestra-limit-resets-at"]).toEqual(
+      expect.any(String),
+    );
   });
 
   test("blocks request with 429 when user limit is exceeded", async ({
@@ -333,12 +338,20 @@ describe("LLM proxy limit enforcement (integration)", () => {
   test("allows request when limits are not exceeded", async ({ makeAgent }) => {
     const agent = await makeAgent({ name: "Under Limit Agent" });
 
-    // Create agent limit with a very high threshold (1B tokens)
+    // Create two agent limits so response headers can expose the tighter
+    // applicable budget before the request is sent upstream.
     await LimitModel.create({
       entityType: "agent",
       entityId: agent.id,
       limitType: "token_cost",
       limitValue: 1_000_000_000,
+      model: ["gpt-4o"],
+    });
+    await LimitModel.create({
+      entityType: "agent",
+      entityId: agent.id,
+      limitType: "token_cost",
+      limitValue: 5,
       model: ["gpt-4o"],
     });
 
@@ -355,6 +368,8 @@ describe("LLM proxy limit enforcement (integration)", () => {
     });
 
     expect(response.statusCode).toBe(200);
+    expect(response.headers["x-archestra-limit-remaining"]).toBe("5");
+    expect(response.headers["x-archestra-limit-value"]).toBe("5");
   });
 
   test("records usage in limit after successful request", async ({

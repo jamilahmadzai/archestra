@@ -450,21 +450,48 @@ export async function handleLLMProxy<
     authMethod = isLoopbackAddress(request.ip) ? "internal" : "provider_key";
   }
 
+  const usageLimitHeaders: Record<string, string> = {};
+  const setUsageLimitHeaders = (
+    limitStatus: {
+      remainingUsage: number;
+      limitValue: number;
+      resetsAt: Date | null;
+    } | null,
+  ) => {
+    if (!limitStatus) {
+      return;
+    }
+
+    usageLimitHeaders["X-Archestra-Limit-Remaining"] =
+      limitStatus.remainingUsage.toString();
+    usageLimitHeaders["X-Archestra-Limit-Value"] =
+      limitStatus.limitValue.toString();
+    if (limitStatus.resetsAt) {
+      usageLimitHeaders["X-Archestra-Limit-Resets-At"] =
+        limitStatus.resetsAt.toISOString();
+    }
+
+    for (const [header, value] of Object.entries(usageLimitHeaders)) {
+      reply.header(header, value);
+    }
+  };
+
   // Check usage limits
   try {
     logger.debug(
       { resolvedAgentId },
       `[${providerName}Proxy] Checking usage limits`,
     );
-    const limitViolation =
-      await LimitValidationService.checkLimitsBeforeRequest({
+    const limitCheck =
+      await LimitValidationService.checkLimitsBeforeRequestDetailed({
         agentId: resolvedAgentId,
         userId,
         virtualKeyId,
       });
+    setUsageLimitHeaders(limitCheck.limitStatus);
 
-    if (limitViolation) {
-      const [_refusalMessage, contentMessage] = limitViolation;
+    if (limitCheck.violation) {
+      const [_refusalMessage, contentMessage] = limitCheck.violation;
       logger.info(
         { resolvedAgentId, reason: "token_cost_limit_exceeded" },
         `${providerName} request blocked due to token cost limit`,
@@ -552,7 +579,10 @@ export async function handleLLMProxy<
       logger.debug(
         `[${providerName}Proxy] Preparing streaming response headers (lazy commit)`,
       );
-      sseHeaders = streamAdapter.getSSEHeaders();
+      sseHeaders = {
+        ...streamAdapter.getSSEHeaders(),
+        ...usageLimitHeaders,
+      };
     }
 
     // Helper to commit SSE headers before the first write.

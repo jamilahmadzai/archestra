@@ -33,6 +33,28 @@ type LimitsCleanupIntervalSqlLiteral =
   | "1 week"
   | "1 month";
 
+type LimitValidationStatus = {
+  limitId: string;
+  entityType: LimitEntityType;
+  entityId: string;
+  limitType: "token_cost";
+  currentUsage: number;
+  limitValue: number;
+  remainingUsage: number;
+  isExceeded: boolean;
+  resetsAt: Date | null;
+};
+
+type LimitEvaluation = {
+  status: LimitValidationStatus;
+  violation: [string, string] | null;
+};
+
+type LimitCheckDetails = {
+  violation: [string, string] | null;
+  limitStatus: LimitValidationStatus | null;
+};
+
 class LimitModel {
   // limitsCleanupIntervalSqlLiterals exists basically to compile-time check set of literals
   static readonly limitsCleanupIntervalSqlLiterals: Record<
@@ -542,7 +564,22 @@ export class LimitValidationService {
     userId?: string;
     virtualKeyId?: string;
   }): Promise<null | [string, string]> {
+    const details =
+      await LimitValidationService.checkLimitsBeforeRequestDetailed(params);
+    return details.violation;
+  }
+
+  /**
+   * Check limits and return the most relevant applicable limit metadata for
+   * clients that want to expose remaining budget or reset timing.
+   */
+  static async checkLimitsBeforeRequestDetailed(params: {
+    agentId: string;
+    userId?: string;
+    virtualKeyId?: string;
+  }): Promise<LimitCheckDetails> {
     const { agentId, userId, virtualKeyId } = params;
+    const statuses: LimitValidationStatus[] = [];
 
     try {
       logger.info(
@@ -599,15 +636,22 @@ export class LimitValidationService {
         logger.info(
           `[LimitValidation] Checking virtual-key-level limits for: ${virtualKeyId}`,
         );
-        const vkLimitViolation = await LimitValidationService.checkEntityLimits(
-          "virtual_key",
-          virtualKeyId,
-        );
-        if (vkLimitViolation) {
+        const vkLimitCheck =
+          await LimitValidationService.checkEntityLimitsDetailed(
+            "virtual_key",
+            virtualKeyId,
+          );
+        statuses.push(...vkLimitCheck.statuses);
+        if (vkLimitCheck.violation) {
           logger.info(
             `[LimitValidation] BLOCKED by virtual-key-level limit for: ${virtualKeyId}`,
           );
-          return vkLimitViolation;
+          return {
+            violation: vkLimitCheck.violation,
+            limitStatus:
+              vkLimitCheck.violationStatus ??
+              pickMostConstrainedLimitStatus(statuses),
+          };
         }
         logger.info(
           `[LimitValidation] Virtual-key-level limits OK for: ${virtualKeyId}`,
@@ -618,25 +662,42 @@ export class LimitValidationService {
         logger.info(
           `[LimitValidation] Checking user-level limits for: ${userId}`,
         );
-        const userLimitViolation =
-          await LimitValidationService.checkEntityLimits("user", userId);
-        if (userLimitViolation) {
+        const userLimitCheck =
+          await LimitValidationService.checkEntityLimitsDetailed(
+            "user",
+            userId,
+          );
+        statuses.push(...userLimitCheck.statuses);
+        if (userLimitCheck.violation) {
           logger.info(
             `[LimitValidation] BLOCKED by user-level limit for: ${userId}`,
           );
-          return userLimitViolation;
+          return {
+            violation: userLimitCheck.violation,
+            limitStatus:
+              userLimitCheck.violationStatus ??
+              pickMostConstrainedLimitStatus(statuses),
+          };
         }
         if (organizationId) {
-          const defaultUserLimitViolation =
-            await LimitValidationService.checkDefaultUserLimit({
+          const defaultUserLimitCheck =
+            await LimitValidationService.checkDefaultUserLimitDetailed({
               organizationId,
               userId,
             });
-          if (defaultUserLimitViolation) {
+          if (defaultUserLimitCheck.status) {
+            statuses.push(defaultUserLimitCheck.status);
+          }
+          if (defaultUserLimitCheck.violation) {
             logger.info(
               `[LimitValidation] BLOCKED by default user limit for: ${userId}`,
             );
-            return defaultUserLimitViolation;
+            return {
+              violation: defaultUserLimitCheck.violation,
+              limitStatus:
+                defaultUserLimitCheck.status ??
+                pickMostConstrainedLimitStatus(statuses),
+            };
           }
         }
         logger.info(`[LimitValidation] User-level limits OK for: ${userId}`);
@@ -645,13 +706,22 @@ export class LimitValidationService {
       logger.info(
         `[LimitValidation] Checking agent-level limits for: ${agentId}`,
       );
-      const agentLimitViolation =
-        await LimitValidationService.checkEntityLimits("agent", agentId);
-      if (agentLimitViolation) {
+      const agentLimitCheck =
+        await LimitValidationService.checkEntityLimitsDetailed(
+          "agent",
+          agentId,
+        );
+      statuses.push(...agentLimitCheck.statuses);
+      if (agentLimitCheck.violation) {
         logger.info(
           `[LimitValidation] BLOCKED by agent-level limit for: ${agentId}`,
         );
-        return agentLimitViolation;
+        return {
+          violation: agentLimitCheck.violation,
+          limitStatus:
+            agentLimitCheck.violationStatus ??
+            pickMostConstrainedLimitStatus(statuses),
+        };
       }
       logger.info(`[LimitValidation] Agent-level limits OK for: ${agentId}`);
 
@@ -672,13 +742,22 @@ export class LimitValidationService {
           logger.info(
             `[LimitValidation] Checking team limit for team: ${team.id}`,
           );
-          const teamLimitViolation =
-            await LimitValidationService.checkEntityLimits("team", team.id);
-          if (teamLimitViolation) {
+          const teamLimitCheck =
+            await LimitValidationService.checkEntityLimitsDetailed(
+              "team",
+              team.id,
+            );
+          statuses.push(...teamLimitCheck.statuses);
+          if (teamLimitCheck.violation) {
             logger.info(
               `[LimitValidation] BLOCKED by team-level limit for team: ${team.id}`,
             );
-            return teamLimitViolation;
+            return {
+              violation: teamLimitCheck.violation,
+              limitStatus:
+                teamLimitCheck.violationStatus ??
+                pickMostConstrainedLimitStatus(statuses),
+            };
           }
           logger.info(
             `[LimitValidation] Team-level limits OK for team: ${team.id}`,
@@ -690,16 +769,22 @@ export class LimitValidationService {
           logger.info(
             `[LimitValidation] Checking organization-level limits for org: ${organizationId}`,
           );
-          const orgLimitViolation =
-            await LimitValidationService.checkEntityLimits(
+          const orgLimitCheck =
+            await LimitValidationService.checkEntityLimitsDetailed(
               "organization",
               organizationId,
             );
-          if (orgLimitViolation) {
+          statuses.push(...orgLimitCheck.statuses);
+          if (orgLimitCheck.violation) {
             logger.info(
               `[LimitValidation] BLOCKED by organization-level limit for org: ${organizationId}`,
             );
-            return orgLimitViolation;
+            return {
+              violation: orgLimitCheck.violation,
+              limitStatus:
+                orgLimitCheck.violationStatus ??
+                pickMostConstrainedLimitStatus(statuses),
+            };
           }
           logger.info(
             `[LimitValidation] Organization-level limits OK for org: ${organizationId}`,
@@ -710,23 +795,27 @@ export class LimitValidationService {
       logger.info(
         `[LimitValidation] All limits OK for agent: ${agentId} - ALLOWING request`,
       );
-      return null; // No limits exceeded
+      return {
+        violation: null,
+        limitStatus: pickMostConstrainedLimitStatus(statuses),
+      };
     } catch (error) {
       logger.error(
         `[LimitValidation] Error checking limits before request: ${error}`,
       );
       // In case of error, allow the request to proceed
-      return null;
+      return { violation: null, limitStatus: null };
     }
   }
 
-  /**
-   * Check if current token cost usage has exceeded limits for a specific entity
-   */
-  private static async checkEntityLimits(
+  private static async checkEntityLimitsDetailed(
     entityType: LimitEntityType,
     entityId: string,
-  ): Promise<null | [string, string]> {
+  ): Promise<{
+    violation: [string, string] | null;
+    violationStatus: LimitValidationStatus | null;
+    statuses: LimitValidationStatus[];
+  }> {
     try {
       logger.info(
         `[LimitValidation] Querying limits for ${entityType} ${entityId}`,
@@ -745,128 +834,36 @@ export class LimitValidationService {
         logger.info(
           `[LimitValidation] No token_cost limits found for ${entityType} ${entityId} - allowing`,
         );
-        return null;
+        return { violation: null, violationStatus: null, statuses: [] };
       }
+
+      const statuses: LimitValidationStatus[] = [];
 
       for (const limit of limits) {
         logger.info(
           `[LimitValidation] Checking limit ${limit.id} for ${entityType} ${entityId}`,
         );
 
-        // For token_cost limits, convert tokens to actual cost using token prices
-        let comparisonValue = 0;
-        let limitDescription = "tokens";
-        let totalTokensIn = 0;
-        let totalTokensOut = 0;
+        const evaluation = await evaluateTokenCostLimit({
+          entityType,
+          entityId,
+          limit,
+        });
+        statuses.push(evaluation.status);
 
-        if (limit.limitType === "token_cost") {
-          try {
-            // Get per-model usage from limit_model_usage table
-            const modelUsages = await db
-              .select()
-              .from(schema.limitModelUsageTable)
-              .where(eq(schema.limitModelUsageTable.limitId, limit.id));
-
-            if (modelUsages.length === 0) {
-              logger.warn(
-                `[LimitValidation] No model usage records found for limit ${limit.id}`,
-              );
-              comparisonValue = 0;
-            } else {
-              let totalCost = 0;
-
-              for (const usage of modelUsages) {
-                // Track total tokens for metadata
-                totalTokensIn += usage.currentUsageTokensIn;
-                totalTokensOut += usage.currentUsageTokensOut;
-
-                // Look up model by modelId only — limit usage records don't store provider
-                const modelEntry = await ModelModel.findByModelIdOnly(
-                  usage.model,
-                );
-                const pricing = ModelModel.getEffectivePricing(
-                  modelEntry,
-                  usage.model,
-                );
-
-                const inputCost =
-                  (usage.currentUsageTokensIn *
-                    parseFloat(pricing.pricePerMillionInput)) /
-                  1000000;
-                const outputCost =
-                  (usage.currentUsageTokensOut *
-                    parseFloat(pricing.pricePerMillionOutput)) /
-                  1000000;
-                const modelCost = inputCost + outputCost;
-
-                totalCost += modelCost;
-
-                logger.debug(
-                  `[LimitValidation] Model ${usage.model}: ${usage.currentUsageTokensIn} in + ${usage.currentUsageTokensOut} out = $${modelCost.toFixed(2)}`,
-                );
-              }
-
-              comparisonValue = totalCost;
-              limitDescription = "cost_dollars";
-
-              logger.debug(
-                `[LimitValidation] Total cost for limit ${limit.id}: $${totalCost.toFixed(2)} across ${modelUsages.length} models`,
-              );
-            }
-          } catch (error) {
-            logger.error(
-              `[LimitValidation] Error calculating cost for limit ${limit.id}: ${error}`,
-            );
-          }
-        }
-
-        if (comparisonValue >= limit.limitValue) {
+        if (evaluation.violation) {
           logger.info(
-            `[LimitValidation] LIMIT EXCEEDED for ${entityType} ${entityId}: ${comparisonValue} ${limitDescription} >= ${limit.limitValue}`,
+            `[LimitValidation] LIMIT EXCEEDED for ${entityType} ${entityId}: ${evaluation.status.currentUsage} cost_dollars >= ${limit.limitValue}`,
           );
 
-          // Calculate remaining based on the comparison type (tokens vs dollars)
-          const remaining = Math.max(0, limit.limitValue - comparisonValue);
-          const totalTokens = totalTokensIn + totalTokensOut;
-
-          // For metadata, use token counts for programmatic access
-          const archestraMetadata = `
-<archestra-limit-type>token_cost</archestra-limit-type>
-<archestra-limit-entity-type>${entityType}</archestra-limit-entity-type>
-<archestra-limit-entity-id>${entityId}</archestra-limit-entity-id>
-<archestra-limit-current-usage>${totalTokens}</archestra-limit-current-usage>
-<archestra-limit-value>${limit.limitValue}</archestra-limit-value>
-<archestra-limit-remaining>${Math.max(0, limit.limitValue - totalTokens)}</archestra-limit-remaining>`;
-
-          // For user message, use appropriate units based on limit type
-          let contentMessage: string;
-          if (limitDescription === "cost_dollars") {
-            contentMessage = `
-I cannot process this request because the ${entityType}-level token cost limit has been exceeded.
-
-Current usage: $${comparisonValue.toFixed(2)}
-Limit: $${limit.limitValue.toFixed(2)}
-Remaining: $${remaining.toFixed(2)}
-
-Please contact your administrator to increase the limit or wait for the usage to reset.`;
-          } else {
-            contentMessage = `
-I cannot process this request because the ${entityType}-level token cost limit has been exceeded.
-
-Current usage: ${totalTokens.toLocaleString()} tokens
-Limit: ${limit.limitValue.toLocaleString()} tokens
-Remaining: ${Math.max(0, limit.limitValue - totalTokens).toLocaleString()} tokens
-
-Please contact your administrator to increase the limit or wait for the usage to reset.`;
-          }
-
-          const refusalMessage = `${archestraMetadata}
-${contentMessage}`;
-
-          return [refusalMessage, contentMessage];
+          return {
+            violation: evaluation.violation,
+            violationStatus: evaluation.status,
+            statuses,
+          };
         } else {
           logger.info(
-            `[LimitValidation] Limit OK for ${entityType} ${entityId}: ${comparisonValue} < ${limit.limitValue}`,
+            `[LimitValidation] Limit OK for ${entityType} ${entityId}: ${evaluation.status.currentUsage} < ${limit.limitValue}`,
           );
         }
       }
@@ -874,19 +871,22 @@ ${contentMessage}`;
       logger.info(
         `[LimitValidation] All ${limits.length} limits OK for ${entityType} ${entityId}`,
       );
-      return null; // No limits exceeded for this entity
+      return { violation: null, violationStatus: null, statuses };
     } catch (error) {
       logger.error(
         `[LimitValidation] Error checking ${entityType} limits for ${entityId}: ${error}`,
       );
-      return null; // Allow request on error
+      return { violation: null, violationStatus: null, statuses: [] };
     }
   }
 
-  private static async checkDefaultUserLimit(params: {
+  private static async checkDefaultUserLimitDetailed(params: {
     organizationId: string;
     userId: string;
-  }): Promise<null | [string, string]> {
+  }): Promise<{
+    violation: [string, string] | null;
+    status: LimitValidationStatus | null;
+  }> {
     try {
       const [organization] = await db
         .select({
@@ -902,7 +902,7 @@ ${contentMessage}`;
         .limit(1);
 
       if (!organization?.defaultUserLimitValue) {
-        return null;
+        return { violation: null, status: null };
       }
 
       const customUserLimits = await LimitModel.findLimitsForValidation(
@@ -914,7 +914,7 @@ ${contentMessage}`;
         logger.info(
           `[LimitValidation] Skipping default user limit for ${params.userId}: custom user limit exists`,
         );
-        return null;
+        return { violation: null, status: null };
       }
 
       const usage = await getDefaultUserLimitUsage({
@@ -924,27 +924,151 @@ ${contentMessage}`;
         cleanupInterval: organization.defaultUserLimitCleanupInterval ?? "1w",
       });
 
-      if (usage.cost < organization.defaultUserLimitValue) {
-        return null;
-      }
-
-      return buildLimitViolationResponse({
+      const status: LimitValidationStatus = {
+        limitId: "default_user",
         entityType: "user",
         entityId: params.userId,
+        limitType: "token_cost",
+        currentUsage: usage.cost,
         limitValue: organization.defaultUserLimitValue,
-        comparisonValue: usage.cost,
-        limitDescription: "cost_dollars",
-        totalTokensIn: usage.tokensIn,
-        totalTokensOut: usage.tokensOut,
-      });
+        remainingUsage: Math.max(
+          0,
+          organization.defaultUserLimitValue - usage.cost,
+        ),
+        isExceeded: usage.cost >= organization.defaultUserLimitValue,
+        resetsAt: null,
+      };
+
+      if (usage.cost < organization.defaultUserLimitValue) {
+        return { violation: null, status };
+      }
+
+      return {
+        violation: buildLimitViolationResponse({
+          entityType: "user",
+          entityId: params.userId,
+          limitValue: organization.defaultUserLimitValue,
+          comparisonValue: usage.cost,
+          limitDescription: "cost_dollars",
+          totalTokensIn: usage.tokensIn,
+          totalTokensOut: usage.tokensOut,
+        }),
+        status,
+      };
     } catch (error) {
       logger.error(
         { error, params },
         "[LimitValidation] Error checking default user limit",
       );
-      return null;
+      return { violation: null, status: null };
     }
   }
+}
+
+async function evaluateTokenCostLimit(params: {
+  entityType: LimitEntityType;
+  entityId: string;
+  limit: Limit;
+}): Promise<LimitEvaluation> {
+  let comparisonValue = 0;
+  let totalTokensIn = 0;
+  let totalTokensOut = 0;
+
+  try {
+    const modelUsages = await db
+      .select()
+      .from(schema.limitModelUsageTable)
+      .where(eq(schema.limitModelUsageTable.limitId, params.limit.id));
+
+    if (modelUsages.length === 0) {
+      logger.warn(
+        `[LimitValidation] No model usage records found for limit ${params.limit.id}`,
+      );
+    }
+
+    for (const usage of modelUsages) {
+      totalTokensIn += usage.currentUsageTokensIn;
+      totalTokensOut += usage.currentUsageTokensOut;
+
+      const modelEntry = await ModelModel.findByModelIdOnly(usage.model);
+      const pricing = ModelModel.getEffectivePricing(modelEntry, usage.model);
+
+      const inputCost =
+        (usage.currentUsageTokensIn *
+          parseFloat(pricing.pricePerMillionInput)) /
+        1000000;
+      const outputCost =
+        (usage.currentUsageTokensOut *
+          parseFloat(pricing.pricePerMillionOutput)) /
+        1000000;
+      const modelCost = inputCost + outputCost;
+
+      comparisonValue += modelCost;
+
+      logger.debug(
+        `[LimitValidation] Model ${usage.model}: ${usage.currentUsageTokensIn} in + ${usage.currentUsageTokensOut} out = $${modelCost.toFixed(2)}`,
+      );
+    }
+  } catch (error) {
+    logger.error(
+      `[LimitValidation] Error calculating cost for limit ${params.limit.id}: ${error}`,
+    );
+  }
+
+  const status: LimitValidationStatus = {
+    limitId: params.limit.id,
+    entityType: params.entityType,
+    entityId: params.entityId,
+    limitType: "token_cost",
+    currentUsage: comparisonValue,
+    limitValue: params.limit.limitValue,
+    remainingUsage: Math.max(0, params.limit.limitValue - comparisonValue),
+    isExceeded: comparisonValue >= params.limit.limitValue,
+    resetsAt: getLimitResetsAt(params.limit),
+  };
+
+  return {
+    status,
+    violation: status.isExceeded
+      ? buildLimitViolationResponse({
+          entityType: params.entityType,
+          entityId: params.entityId,
+          limitValue: params.limit.limitValue,
+          comparisonValue,
+          limitDescription: "cost_dollars",
+          totalTokensIn,
+          totalTokensOut,
+        })
+      : null,
+  };
+}
+
+function pickMostConstrainedLimitStatus(
+  statuses: LimitValidationStatus[],
+): LimitValidationStatus | null {
+  if (statuses.length === 0) {
+    return null;
+  }
+
+  return [...statuses].sort((a, b) => a.remainingUsage - b.remainingUsage)[0];
+}
+
+function getLimitResetsAt(limit: Limit): Date | null {
+  if (!limit.lastCleanup || !limit.cleanupInterval) {
+    return null;
+  }
+
+  const intervalsMs: Record<LimitCleanupInterval, number> = {
+    "1h": 60 * 60 * 1000,
+    "12h": 12 * 60 * 60 * 1000,
+    "24h": 24 * 60 * 60 * 1000,
+    "1w": 7 * 24 * 60 * 60 * 1000,
+    "1m": 30 * 24 * 60 * 60 * 1000,
+  };
+
+  return new Date(
+    limit.lastCleanup.getTime() + intervalsMs[limit.cleanupInterval],
+  );
 }
 
 function buildOrganizationLimitScopeCondition(organizationId: string): SQL {
